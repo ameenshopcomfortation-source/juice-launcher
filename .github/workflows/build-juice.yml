@@ -1,0 +1,67 @@
+name: build-juice
+on:
+  push:
+    paths: ['.github/workflows/build-juice.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  APP_NAME: "Juice Launcher"          # ชื่อแอพ
+  APP_ID: "com.juice.launcher"         # รหัสแอพ (ตัวเล็ก คั่นด้วยจุด)
+  BASE: 97dd36553a67cbd7af3038603464f7725b9efaa0
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: starling-client/starling
+          ref: ${{ env.BASE }}
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '25' }
+      - name: Android SDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "build-tools;35.0.0" "platforms;android-36" "ndk;28.2.13676358" > /dev/null
+      - name: Rust
+        run: |
+          bash tools/ci/rustup_install.sh --profile minimal --component rust-src --target aarch64-linux-android
+          cargo install cargo-ndk --version 3.5.4 --locked
+      - name: ตั้งชื่อแอพของเรา
+        run: |
+          sed -i "s|^APPLICATION_ID = .*|APPLICATION_ID = \"$APP_ID\"|; s|^LABEL = .*|LABEL = \"$APP_NAME\"|" packaging/android/build_apk.py
+          # ไม่ให้แอพเด้งอัปเดตไปเป็นของ Starling
+          sed -i "s|^pub const REPOSITORIES: .*|pub const REPOSITORIES: [\&str; 1] = [\"$GITHUB_REPOSITORY\"];|" crates/horizon-client/src/starling_releases.rs
+      - name: เพิ่ม swap กันแรมหมด
+        run: |
+          sudo fallocate -l 16G /mnt/extra.swap
+          sudo chmod 600 /mnt/extra.swap
+          sudo mkswap /mnt/extra.swap
+          sudo swapon /mnt/extra.swap
+      - name: เก็บกุญแจเซ็นแอพไว้ใช้ซ้ำ
+        uses: actions/cache@v4
+        with:
+          path: target/android/debug.keystore
+          key: juice-keystore-v1
+      - name: Build APK (โหมด fast)
+        env:
+          CARGO_BUILD_JOBS: 3
+        run: python3 packaging/android/build_apk.py --abi arm64-v8a --profile fast
+      - uses: actions/upload-artifact@v4
+        with:
+          name: juice-launcher-apk
+          path: target/android/*.apk
+          if-no-files-found: error
+      - name: ปล่อยไฟล์ APK ไว้หน้า Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "juice-$GITHUB_RUN_NUMBER" target/android/*.apk \
+            -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "Juice Launcher $GITHUB_RUN_NUMBER" --notes "Built from Starling (MIT) $BASE"
