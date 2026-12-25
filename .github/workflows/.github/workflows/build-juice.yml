@@ -1,0 +1,128 @@
+# วางที่ .github/workflows/build-juice.yml ใน repo ของคุณ
+# ฐาน: Starling คอมมิตสุดท้ายที่ใช้สัญญา MIT (เก็บ LICENSE และเครดิตเดิมไว้)
+name: build-juice
+on:
+  push:
+    paths: ['.github/workflows/build-juice.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  APP_NAME: "Juice Launcher"          # ชื่อแอพ
+  APP_ID: "com.juice.launcher"         # รหัสแอพ (ตัวเล็ก คั่นด้วยจุด)
+  BASE: 97dd36553a67cbd7af3038603464f7725b9efaa0
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: starling-client/starling
+          ref: ${{ env.BASE }}
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '25' }
+      - name: Android SDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "build-tools;35.0.0" "platforms;android-36" "ndk;28.2.13676358" > /dev/null
+      - name: Rust
+        run: |
+          bash tools/ci/rustup_install.sh --profile minimal --component rust-src --target aarch64-linux-android
+          cargo install cargo-ndk --version 3.5.4 --locked
+      - name: ตั้งชื่อแอพของเรา
+        run: |
+          sed -i "s|^APPLICATION_ID = .*|APPLICATION_ID = \"$APP_ID\"|; s|^LABEL = .*|LABEL = \"$APP_NAME\"|" packaging/android/build_apk.py
+          # ไม่ให้แอพเด้งอัปเดตไปเป็นของ Starling
+          sed -i "s|^pub const REPOSITORIES: .*|pub const REPOSITORIES: [\&str; 1] = [\"$GITHUB_REPOSITORY\"];|" crates/horizon-client/src/starling_releases.rs
+      - name: โหลดโลโก้จาก repo ของเรา
+        run: curl -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/juice-logo.jpg" -o juice-logo.jpg
+      - name: ใส่ระบบ Juice (เมนู หน้าโหลด ม็อด ปุ่ม ไอคอน)
+        run: |
+          python3 -m pip install --quiet pillow
+          cat > /tmp/juice.py <<'PY'
+          import re, pathlib
+          from PIL import Image
+          P = pathlib.Path
+          def sub(path, old, new):
+              p = P(path); s = p.read_text(encoding='utf-8')
+              assert old in s, f'not found: {old} in {path}'
+              p.write_text(s.replace(old, new), encoding='utf-8')
+          # 1) ข้อความบนเมนูและหน้าโหลด (เฉพาะในประโยค ไม่แตะชื่อโฟลเดอร์)
+          lit = re.compile(r'"(?:[^"\\\n]|\\.)*"')
+          def rename(m):
+              return re.sub(r'Starling(?=Dev\b|Preview\b|Visuals|(?!\w))', 'Juice', m.group(0))
+          files = [*P('packaging/android/java').rglob('*.java')]
+          for d in ('horizon-client', 'horizon-client-render', 'horizon-client-core', 'horizon-mod-host', 'horizon-mod-package', 'starling-account'):
+              for ext in ('rs', 'json'):
+                  files += [f for f in P('crates', d).rglob('*.' + ext) if 'tests' not in f.parts]
+          keep = ('JuanLuci', 'Copyright', 'redit')
+          files.append(P('packaging/android/build_apk.py'))
+          one = lambda m: m.group(0) if any(k in m.group(0) for k in keep) else rename(m)
+          for f in files:
+              old = f.read_text(encoding='utf-8'); new = lit.sub(one, old)
+              if new != old: f.write_text(new, encoding='utf-8')
+          # ธีมสี: เปลี่ยนโทนม่วง/น้ำเงินหลักเป็นส้ม Juice
+          import colorsys
+          def orange(m):
+              v = int(m.group(1), 16)
+              h, l, sat = colorsys.rgb_to_hls((v >> 16) / 255, (v >> 8 & 255) / 255, (v & 255) / 255)
+              if not (0.62 <= h <= 0.82 and sat > 0.35): return m.group(0)
+              hue = 0.135 if l > 0.65 else 0.08   # สีอ่อน=เหลือง สีหลัก=ส้ม
+              r, g, b = colorsys.hls_to_rgb(hue, l, 1.0)
+              return '0x%02X%02X%02X' % (round(r*255), round(g*255), round(b*255))
+          for f in P('crates/horizon-theme/src').rglob('*.rs'):
+              f.write_text(re.sub(r'0x([0-9a-fA-F]{6})\b', orange, f.read_text(encoding='utf-8')), encoding='utf-8')
+          sub('packaging/android/res/values-v31/themes.xml', '#FF16161C', '#FF2A1A05')
+          # 3) หน้าม็อด
+          sub('crates/horizon-client/src/game/starling/mod_catalog.rs', '(Shelf::Mods, "Mods")', '(Shelf::Mods, "Juice Mods")')
+          # 4) ปุ่มเริ่มต้นตามภาพ (x, y, ขนาด)
+          L = 'crates/horizon-client-render/src/touch/layout.rs'
+          for name, val in {'Sneak': '0.06, 0.31, 0.12', 'Jump': '0.87, 0.75, 0.20',
+                            'Attack': '0.91, 0.30, 0.19', 'Use': '0.74, 0.30, 0.19',
+                            'Sprint': '0.74, 0.80, 0.11'}.items():
+              p = P(L); s = p.read_text(encoding='utf-8')
+              s, n = re.subn(r'Placement::new\([^)]*\),(\s*// ' + name + r'\b)', f'Placement::new({val}),\\1', s, count=1)
+              assert n == 1, name
+              p.write_text(s, encoding='utf-8')
+          # 2) โลโก้ Juice จากรูปใน repo
+          logo = P(__import__('os').environ['GITHUB_WORKSPACE']) / 'juice-logo.jpg'
+          im = Image.open(logo).convert('RGBA')
+          for f in P('packaging/icons/hicolor').glob('*/apps/horizon.png'):
+              size = int(f.parts[-3].split('x')[0])
+              im.resize((size, size), Image.LANCZOS).save(f)
+          PY
+          python3 /tmp/juice.py
+      - name: เพิ่ม swap กันแรมหมด
+        run: |
+          sudo fallocate -l 16G /mnt/extra.swap
+          sudo chmod 600 /mnt/extra.swap
+          sudo mkswap /mnt/extra.swap
+          sudo swapon /mnt/extra.swap
+      - name: เก็บกุญแจเซ็นแอพไว้ใช้ซ้ำ
+        uses: actions/cache@v4
+        with:
+          path: target/android/debug.keystore
+          key: juice-keystore-v1
+      - name: Build APK (โหมด fast)
+        env:
+          CARGO_BUILD_JOBS: 3
+        run: python3 packaging/android/build_apk.py --abi arm64-v8a --profile fast
+      - run: cp target/android/starling-*.apk target/android/juice-launcher.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: juice-launcher-apk
+          path: target/android/juice-launcher.apk
+          if-no-files-found: error
+      - name: ปล่อยไฟล์ APK ไว้หน้า Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "juice-$GITHUB_RUN_NUMBER" target/android/juice-launcher.apk \
+            -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "Juice Launcher $GITHUB_RUN_NUMBER" --notes "Built from Starling (MIT) $BASE"
